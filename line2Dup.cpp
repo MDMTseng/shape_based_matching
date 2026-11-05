@@ -18,6 +18,8 @@
 #include <immintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__riscv_vector)
+#include <riscv_vector.h>   // RVV 0.7.1 (T-Head C906), hand intrinsics: the toolchain does not auto-vectorise
 #endif
 
 using namespace std;
@@ -62,6 +64,7 @@ struct StageProfile {
     // to thread-time, not wall time; their RATIO is what splits coarse_match_ms).
     double tmpl_sim_ms = 0, tmpl_scan_ms = 0, tmpl_refine_ms = 0;
     long   cand_total = 0, cand_capped = 0, templates = 0;
+    double local_ms = 0; long local_calls = 0, local_feats = 0;   // the T4 refine's similarityLocal calls
     bool enabled = false;
 
     void print() const {
@@ -73,6 +76,7 @@ struct StageProfile {
         sbm_prof_print( "  %-28s %7.1fms", "Fused spread+LUT+linearize", fused_spread_lut_ms);
         sbm_prof_print( "  %-28s %7.1fms", "Coarse similarity", coarse_match_ms);
         sbm_prof_print( "  %-28s %7.1fms", "Pyramid refinement", refine_ms);
+        if (local_calls) sbm_prof_print( "    similarityLocal: %ld calls, %.1f ms (%.1f us each, %.0f features avg)", local_calls, local_ms, 1000.0 * local_ms / local_calls, (double)local_feats / local_calls);
         {
             double tsum = tmpl_sim_ms + tmpl_scan_ms + tmpl_refine_ms;
             if (tsum > 0)
@@ -1431,7 +1435,7 @@ static void similarity(const std::vector<Mat> &linear_memories, const Template &
     const int BATCH = 63;
 
     // Pre-allocate acc8 outside the batch loop — avoid repeated alloc/free per batch
-#if defined(__AVX2__) || defined(__aarch64__)
+#if defined(__AVX2__) || defined(__aarch64__) || defined(__riscv_vector)
     std::vector<uint8_t> acc8(template_positions);
 #endif
 
@@ -1495,6 +1499,24 @@ static void similarity(const std::vector<Mat> &linear_memories, const Template &
             for (; j < template_positions; ++j)
                 dst_ptr[j] += (short)acc8[j];
         }
+#elif defined(__riscv_vector)
+        // RVV mirror of the AVX2/NEON uint8 batch: <= 63 features x 4 = 252 fits a byte, widen once.
+        std::memset(acc8.data(), 0, template_positions);
+        for (int fi = batch_start; fi < batch_end; ++fi) {
+            const uchar *lm_ptr = lm_ptrs[fi];
+            for (int j = 0; j < template_positions;) {
+                const size_t vl = vsetvl_e8m8(template_positions - j);
+                vse8_v_u8m8(acc8.data() + j, vadd_vv_u8m8(vle8_v_u8m8(acc8.data() + j, vl), vle8_v_u8m8(lm_ptr + j, vl), vl), vl);
+                j += (int)vl;
+            }
+        }
+        for (int j = 0; j < template_positions;) {
+            const size_t vl = vsetvl_e8m4(template_positions - j);
+            vint16m8_t d = vle16_v_i16m8(dst_ptr + j, vl);
+            vint16m8_t w = vreinterpret_v_u16m8_i16m8(vwaddu_vx_u16m8(vle8_v_u8m4(acc8.data() + j, vl), 0, vl));
+            vse16_v_i16m8(dst_ptr + j, vadd_vv_i16m8(d, w, vl), vl);
+            j += (int)vl;
+        }
 #else
         // Non-AVX2: original MIPP path (int16 widening per feature)
         mipp::Reg<uint8_t> zero_v(uint8_t(0));
@@ -1520,7 +1542,9 @@ static void similarityLocal(const std::vector<Mat> &linear_memories, const Templ
     CV_Assert(templ.features.size() < 8192);
 
     int W = size.width / T;
-    dst = Mat::zeros(16, 16, CV_16U);
+    // create() keeps the caller's buffer when it is already 16x16 16U: this runs once per candidate
+    // per level, and a fresh Mat::zeros each time cost more than the sums on a C906.
+    dst.create(16, 16, CV_16U); std::memset(dst.data, 0, 16 * 16 * sizeof(ushort));
 
     int offset_x = (center.x / T - 8) * T;
     int offset_y = (center.y / T - 8) * T;
@@ -1557,6 +1581,39 @@ static void similarityLocal(const std::vector<Mat> &linear_memories, const Templ
                 __m256i s16 = _mm256_cvtepu8_epi16(s8);
                 __m256i d16 = _mm256_loadu_si256((const __m256i*)(dst_ptr + j));
                 _mm256_storeu_si256((__m256i*)(dst_ptr + j), _mm256_add_epi16(d16, s16));
+            }
+        }
+        return;
+    }
+#endif
+#if defined(__riscv_vector)
+    // The AVX2 batch above, in RVV: one 16-byte window row is exactly one e8m1 register at VLEN 128.
+    // SBM_NO_LOCALACC=1 falls back to the MIPP loop (which on RISC-V is MIPP's scalar emulation).
+    if (!getenv("SBM_NO_LOCALACC")) {
+        std::vector<const uchar*> lm; lm.reserve(templ.features.size());
+        for (int i = 0; i < (int)templ.features.size(); ++i) {
+            Feature f = templ.features[i]; f.x += offset_x; f.y += offset_y;
+            if (f.x < 0 || f.y < 0 || f.x >= size.width || f.y >= size.height) continue;
+            lm.push_back(accessLinearMemory(linear_memories, f, T, W));
+        }
+        const int BATCH = 63;
+        uint8_t acc8[256];
+        const size_t v16 = vsetvl_e8m1(16);
+        for (int bs = 0; bs < (int)lm.size(); bs += BATCH) {
+            const int be = std::min(bs + BATCH, (int)lm.size());
+            // row outer, features inner: the row's accumulator stays in a register (one load + one add per
+            // feature-row instead of two loads, an add and a store)
+            for (int row = 0; row < 16; ++row) {
+                vuint8m1_t a = vmv_v_x_u8m1(0, v16);
+                const size_t ro = (size_t)row * W;
+                for (int fi = bs; fi < be; ++fi) a = vadd_vv_u8m1(a, vle8_v_u8m1(lm[fi] + ro, v16), v16);
+                vse8_v_u8m1(acc8 + row * 16, a, v16);
+            }
+            for (int j = 0; j < 256;) {
+                const size_t vl = vsetvl_e8m4(256 - j);
+                vint16m8_t d = vle16_v_i16m8(dst_ptr + j, vl);
+                vse16_v_i16m8(dst_ptr + j, vadd_vv_i16m8(d, vreinterpret_v_u16m8_i16m8(vwaddu_vx_u16m8(vle8_v_u8m4(acc8 + j, vl), 0, vl)), vl), vl);
+                j += (int)vl;
             }
         }
         return;
@@ -1649,7 +1706,13 @@ static void similarity_64(const std::vector<Mat> &linear_memories, const Templat
 
         // Now we do an aligned/unaligned add of dst_ptr and lm_ptr with template_positions elements
         int j = 0;
-
+#if defined(__riscv_vector)
+        for (; j < template_positions;) {
+            const size_t vl = vsetvl_e8m8(template_positions - j);
+            vse8_v_u8m8(dst_ptr + j, vadd_vv_u8m8(vle8_v_u8m8(dst_ptr + j, vl), vle8_v_u8m8(lm_ptr + j, vl), vl), vl);
+            j += (int)vl;
+        }
+#endif
         for(; j <= template_positions -mipp::N<uint8_t>(); j+=mipp::N<uint8_t>()){
             mipp::Reg<uint8_t> src_v((uint8_t*)lm_ptr + j);
             mipp::Reg<uint8_t> dst_v((uint8_t*)dst_ptr + j);
@@ -1672,7 +1735,7 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
 
     // Compute the similarity map in a 16x16 patch around center
     int W = size.width / T;
-    dst = Mat::zeros(16, 16, CV_8U);
+    dst.create(16, 16, CV_8U); std::memset(dst.data, 0, 16 * 16);   // reused, as in similarityLocal
 
     // Offset each feature point by the requested center. Further adjust to (-8,-8) from the
     // center to get the top-left corner of the 16x16 patch.
@@ -1680,6 +1743,25 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
     int offset_x = (center.x / T - 8) * T;
     int offset_y = (center.y / T - 8) * T;
 
+#if defined(__riscv_vector)
+    {   // < 64 features x 4 <= 252: one byte per cell, accumulator in a register per row
+        const uchar *lm[64]; int n = 0;
+        for (int i = 0; i < (int)templ.features.size(); ++i) {
+            Feature f = templ.features[i]; f.x += offset_x; f.y += offset_y;
+            if (f.x < 0 || f.y < 0 || f.x >= size.width || f.y >= size.height) continue;
+            lm[n++] = accessLinearMemory(linear_memories, f, T, W);
+        }
+        const size_t v16 = vsetvl_e8m1(16);
+        uchar *d = dst.ptr<uchar>();
+        for (int row = 0; row < 16; ++row) {
+            vuint8m1_t a = vmv_v_x_u8m1(0, v16);
+            const size_t ro = (size_t)row * W;
+            for (int k = 0; k < n; ++k) a = vadd_vv_u8m1(a, vle8_v_u8m1(lm[k] + ro, v16), v16);
+            vse8_v_u8m1(d + row * 16, a, v16);
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < (int)templ.features.size(); ++i)
     {
         Feature f = templ.features[i];
@@ -1694,6 +1776,10 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
         {
             uchar *dst_ptr = dst.ptr<uchar>();
 
+#if defined(__riscv_vector)
+            if (false) {}   // the RVV path runs before this loop (below the signature), row-outer
+            else
+#endif
             if(mipp::N<uint8_t>() > 16){ // 256 or 512 bits SIMD
                 for (int row = 0; row < 16; row += mipp::N<uint8_t>()/16){
                     mipp::Reg<uint8_t> dst_v((uint8_t*)dst_ptr);
@@ -2655,6 +2741,10 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
             // > toward not-yet-scanned (row r+1, and c+1 in row r), so a flat plateau
             // keeps exactly one cell. SBM_NO_LOCALMAX=1 restores the old scan for A/B.
             static const bool kNoLocalMax = getenv("SBM_NO_LOCALMAX") != nullptr;
+            // SBM_COARSE_MIN=<score>: a higher bar for promotion out of the coarse level than
+            // min_score. Off (0) = min_score, the previous behaviour.
+            static const float kCoarseMin = getenv("SBM_COARSE_MIN") ? (float)atof(getenv("SBM_COARSE_MIN")) : 0.f;
+            const float coarse_threshold = std::max(threshold, kCoarseMin);
             const int _srows = similarities.rows, _scols = similarities.cols;
             const int offset = lowest_T / 2 + (lowest_T % 2 - 1);
             for (int r = 0; r < _srows; ++r)
@@ -2666,7 +2756,7 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                 {
                     const int raw_score = row[c];
                     const float score = (raw_score * 100.f) / (4 * num_features);
-                    if (score <= threshold) continue;
+                    if (score <= coarse_threshold) continue;
                     if (!kNoLocalMax)
                     {
                         bool is_max = true;
@@ -2759,17 +2849,60 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
         if (kDebug) { for (auto &d : dbg_dropped) { Match m = d.first; m.x = -m.x - 1; m.y = -m.y - 1; coarse.push_back(m); } dbg_dropped_count = dbg_dropped.size(); }
     }
 
+    // ---- Per-location cap (SBM_LOC_KEEP=<M>, SBM_LOC_RADIUS=<px at the coarse level>) ----
+    // With several parts in view every angle template fires at every part: 10 parts x 1080
+    // templates was 16.6k candidates and 95% of the matcher's time on a C906. A global top-K
+    // cannot fix that, because the true pose's coarse score is often below an alias of the same
+    // part (other side, 180 deg) - measured: TOPK=128 lost 22 of 58 found parts and got 12 sides
+    // wrong. So the cap is per place: greedy clusters in descending score, each place keeps its
+    // best M, and places never compete with each other. 0 = off.
+    static const int kLocKeep = getenv("SBM_LOC_KEEP") ? atoi(getenv("SBM_LOC_KEEP")) : 0;
+    if (kLocKeep > 0 && !coarse.empty()) {
+        int rad = getenv("SBM_LOC_RADIUS") ? atoi(getenv("SBM_LOC_RADIUS")) : 0;
+        if (rad <= 0) {   // default: half the smallest template side at the coarse level
+            int m = 1 << 30;
+            for (const auto &tp : template_pyramids) { const Template &t = tp.back(); m = std::min(m, std::min(t.width, t.height)); }
+            rad = std::max(4, m / 2);
+        }
+        std::sort(coarse.begin(), coarse.end());   // descending similarity
+        struct Place { int x, y, n; };
+        std::vector<Place> places; std::vector<Match> kept; kept.reserve(coarse.size() / 4 + 16);
+        const long r2 = (long)rad * rad;
+        for (const Match &c : coarse) {
+            Place *home = nullptr;
+            for (auto &p : places) { const long dx = c.x - p.x, dy = c.y - p.y; if (dx * dx + dy * dy <= r2) { home = &p; break; } }
+            if (!home) { places.push_back(Place{c.x, c.y, 0}); home = &places.back(); }
+            if (home->n < kLocKeep) { home->n++; kept.push_back(c); }
+        }
+        if (g_profile.enabled) fprintf(stderr, "[SBM_LOC_KEEP] %zu coarse candidates -> %zu kept at %zu places (radius %d)\n", coarse.size(), kept.size(), places.size(), rad);
+        coarse.swap(kept);
+    }
+
     // ---- Local refinement up the pyramid, one candidate at a time ----
     // Refine neighbours together: sort by template then scene location so consecutive
     // candidates on a core reuse the same ~1 MB of linear-memory rows (L2 instead of
     // L3/DRAM miss per candidate). Order-only; each candidate refines independently and
     // the downstream NMS re-sorts by similarity, so the result is unchanged. Skipped in
     // TOPK_DEBUG, which relies on the dropped candidates staying at the tail.
-    if (!getenv("SBM_TOPK_DEBUG") && !getenv("SBM_NO_CAND_SORT"))
+    // SBM_CAND_SORT_LOC=1: by place first (16-cell tiles), then template. On a core with no L2 (C906)
+    // the local refine is DRAM-latency bound - 16 rows of linear memory per feature - and the
+    // templates refined at one place read overlapping rows, so grouping by place reuses the L1.
+    static const bool kSortLoc = getenv("SBM_CAND_SORT_LOC") != nullptr;
+    if (!getenv("SBM_TOPK_DEBUG") && !getenv("SBM_NO_CAND_SORT")) {
+        if (kSortLoc)
+            std::sort(coarse.begin(), coarse.end(), [](const Match& a, const Match& b){
+                const int ay = a.y >> 4, by = b.y >> 4, ax = a.x >> 4, bx = b.x >> 4;
+                if (ay != by) return ay < by;
+                if (ax != bx) return ax < bx;
+                if (a.template_id != b.template_id) return a.template_id < b.template_id;
+                if (a.y != b.y) return a.y < b.y;
+                return a.x < b.x; });
+        else
         std::sort(coarse.begin(), coarse.end(), [](const Match& a, const Match& b){
             if (a.template_id != b.template_id) return a.template_id < b.template_id;
             if (a.y != b.y) return a.y < b.y;
             return a.x < b.x; });
+    }
     const int n_coarse = static_cast<int>(coarse.size());
     static const bool kDebugPrint = getenv("SBM_TOPK_DEBUG") != nullptr;
     const int n_kept_dbg = kDebugPrint ? (int)(coarse.size() - dbg_dropped_count) : n_coarse;
@@ -2808,14 +2941,21 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
 
                 // Compute local similarity maps for each ColorGradient
                 int numFeatures = 0;
+                const auto _tl0 = std::chrono::high_resolution_clock::now();
 
                 {
                     const Template &templ = tp[start];
                     numFeatures += static_cast<int>(templ.features.size());
 
                     if (templ.features.size() < 64){
-                        similarityLocal_64(lms[0], templ, similarities2, size, T, Point(x, y));
-                        similarities2.convertTo(similarities2, CV_16U);
+                        // 8U into its own reused buffer, widened by hand: convertTo() into the
+                        // 16U map reallocated both buffers on every call (133 us a call on a C906,
+                        // for ~41 features of adds).
+                        static thread_local Mat loc8;
+                        similarityLocal_64(lms[0], templ, loc8, size, T, Point(x, y));
+                        similarities2.create(16, 16, CV_16U);
+                        const uchar *s8 = loc8.ptr<uchar>(); ushort *d16 = similarities2.ptr<ushort>();
+                        for (int k = 0; k < 256; ++k) d16[k] = s8[k];
                     }else if (templ.features.size() < 8192){
                         similarityLocal(lms[0], templ, similarities2, size, T, Point(x, y));
                     }else{
@@ -2823,6 +2963,11 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                     }
                 }
 
+                if (g_profile.enabled) {
+                    const double _tl = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - _tl0).count();
+                    #pragma omp critical(sbm_profile)
+                    { g_profile.local_ms += _tl; g_profile.local_calls++; g_profile.local_feats += numFeatures; }
+                }
                 // Find best local adjustment — find max ushort first, convert once
                 int best_r = -1, best_c = -1;
                 {

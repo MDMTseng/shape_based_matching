@@ -2132,6 +2132,65 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                     discount_buf.resize(src_cols, 0);
                     response_buf.resize(src_cols, 0);
                 }
+#if defined(__riscv_vector)
+                // RVV: the whole row here (vertical OR, horizontal OR with zero padding - OR with 0 is the
+                // scalar path's "skip out of bounds" -, popcount discount and the 8 LUTs by 16-entry
+                // vrgather, decimate by segment load). Same bytes as the scalar path; SBM_NO_RVV_SPREAD=1
+                // runs the generic code below instead.
+                static const bool kNoRvvSpread = getenv("SBM_NO_RVV_SPREAD") != nullptr;
+                if (!kNoRvvSpread) {
+                    const int y0 = std::max(0, r - half), y1 = std::min(src_rows - 1, r + half);
+                    thread_local std::vector<uchar> padb; padb.assign(src_cols + 2 * half, 0);
+                    uchar *vo = padb.data() + half;
+                    for (int x = 0; x < src_cols;) { const size_t vl = vsetvl_e8m8(src_cols - x);
+                        vuint8m8_t a = vle8_v_u8m8(quantized.ptr(y0) + x, vl);
+                        for (int yy = y0 + 1; yy <= y1; ++yy) a = vor_vv_u8m8(a, vle8_v_u8m8(quantized.ptr(yy) + x, vl), vl);
+                        vse8_v_u8m8(vo + x, a, vl); x += (int)vl; }
+                    uchar *hs = hv_spread_buf.data(), *disc = discount_buf.data();
+                    static const uchar pop4b[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
+                    static const uchar disc_tbl[16] = {0, 4, 4, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    const vuint8m8_t popT = vle8_v_u8m8(pop4b, 16), discT = vle8_v_u8m8(disc_tbl, 16);
+                    for (int x = 0; x < src_cols;) { const size_t vl = vsetvl_e8m8(src_cols - x);
+                        vuint8m8_t a = vle8_v_u8m8(padb.data() + x, vl);
+                        for (int k = 1; k <= 2 * half; ++k) a = vor_vv_u8m8(a, vle8_v_u8m8(padb.data() + x + k, vl), vl);
+                        vse8_v_u8m8(hs + x, a, vl);
+                        vuint8m8_t pc = vadd_vv_u8m8(vrgather_vv_u8m8(popT, vand_vx_u8m8(a, 15, vl), vl), vrgather_vv_u8m8(popT, vsrl_vx_u8m8(a, 4, vl), vl), vl);
+                        vse8_v_u8m8(disc + x, vrgather_vv_u8m8(discT, pc, vl), vl);
+                        x += (int)vl; }
+                    const int grid_row = r % T, dec_r = r / T;
+                    uchar *resp = response_buf.data();
+                    for (int ori = 0; ori < 8; ++ori) {
+                        const uchar *lut_ptr = SIMILARITY_LUT + 32 * ori;
+                        const vuint8m8_t lo = vle8_v_u8m8(lut_ptr, 16), hi = vle8_v_u8m8(lut_ptr + 16, 16);
+                        for (int x = 0; x < src_cols;) { const size_t vl = vsetvl_e8m8(src_cols - x);
+                            vuint8m8_t sb = vle8_v_u8m8(hs + x, vl);
+                            vuint8m8_t raw = vmaxu_vv_u8m8(vrgather_vv_u8m8(lo, vand_vx_u8m8(sb, 15, vl), vl), vrgather_vv_u8m8(hi, vsrl_vx_u8m8(sb, 4, vl), vl), vl);
+                            vse8_v_u8m8(resp + x, vsrl_vx_u8m8(vmul_vv_u8m8(raw, vle8_v_u8m8(disc + x, vl), vl), 2, vl), vl);   // raw, disc <= 4
+                            x += (int)vl; }
+                        if (T == 4) {
+                            uchar *mp0 = memories[ori].ptr(grid_row * 4 + 0) + dec_r * mem_w, *mp1 = memories[ori].ptr(grid_row * 4 + 1) + dec_r * mem_w;
+                            uchar *mp2 = memories[ori].ptr(grid_row * 4 + 2) + dec_r * mem_w, *mp3 = memories[ori].ptr(grid_row * 4 + 3) + dec_r * mem_w;
+                            for (int c = 0; c < mem_w;) { const size_t vl = vsetvl_e8m2(mem_w - c);
+                                vuint8m2_t a0, a1, a2, a3; vlseg4e8_v_u8m2(&a0, &a1, &a2, &a3, resp + 4 * c, vl);
+                                vse8_v_u8m2(mp0 + c, a0, vl); vse8_v_u8m2(mp1 + c, a1, vl); vse8_v_u8m2(mp2 + c, a2, vl); vse8_v_u8m2(mp3 + c, a3, vl);
+                                c += (int)vl; }
+                        } else if (T == 8) {
+                            uchar *mp[8]; for (int k = 0; k < 8; ++k) mp[k] = memories[ori].ptr(grid_row * 8 + k) + dec_r * mem_w;
+                            for (int c = 0; c < mem_w;) { const size_t vl = vsetvl_e8m1(mem_w - c);
+                                vuint8m1_t a0, a1, a2, a3, a4, a5, a6, a7; vlseg8e8_v_u8m1(&a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, resp + 8 * c, vl);
+                                vse8_v_u8m1(mp[0] + c, a0, vl); vse8_v_u8m1(mp[1] + c, a1, vl); vse8_v_u8m1(mp[2] + c, a2, vl); vse8_v_u8m1(mp[3] + c, a3, vl);
+                                vse8_v_u8m1(mp[4] + c, a4, vl); vse8_v_u8m1(mp[5] + c, a5, vl); vse8_v_u8m1(mp[6] + c, a6, vl); vse8_v_u8m1(mp[7] + c, a7, vl);
+                                c += (int)vl; }
+                        } else {
+                            for (int c_start = 0; c_start < T; ++c_start) {
+                                uchar *mem_ptr = memories[ori].ptr(grid_row * T + c_start) + dec_r * mem_w;
+                                for (int c = c_start; c < src_cols; c += T) *mem_ptr++ = resp[c];
+                            }
+                        }
+                    }
+                    continue;
+                }
+#endif
                     // --- Step 1: Vertical OR of T rows centered at r ---
                     int y0 = std::max(0, r - half);
                     int y1 = std::min(src_rows - 1, r + half);

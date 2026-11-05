@@ -202,6 +202,28 @@ static cv::Point2f matchEdge_strip(const cv::Mat& templ_img, const cv::Mat& scen
 
 // -----------------------------------------------------------------------
 // Subpixel ROI template match
+
+// TM_CCORR_NORMED for 8U patches on RISC-V (sbm_ccorr.h): the board's OpenCV does it through float DFT
+// with no SIMD, 1655 us for a 30x30 patch over a 46x46 window on a C906; the RVV direct form (lanes =
+// template columns, widening reduction per row, window energy from a squared integral) is 449 us.
+// Not bit-identical to OpenCV (its DFT has float error): max |diff| 1.8e-7 there, same peak.
+#include "sbm_ccorr.h"
+
+
+// SBM_PROFILE set: where refineROI's time goes, printed at exit (diagnostic only).
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+namespace {
+struct RoiProf {
+    double warp = 0, match = 0, total = 0; long nWarp = 0, nMatch = 0, nCalls = 0; bool on;
+    RoiProf() : on(getenv("SBM_PROFILE") != nullptr) {}
+    ~RoiProf() { if (on && nCalls) fprintf(stderr, "[SBM_PROFILE] refineROI: %ld calls %.1f ms | patch warpAffine %ld x %.1f us | point match %ld x %.1f us | rest %.1f ms\n",
+                                    nCalls, total, nWarp, nWarp ? 1000 * warp / nWarp : 0, nMatch, nMatch ? 1000 * match / nMatch : 0, total - warp - match); }
+    static double now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+} g_roiprof;
+}
+
 // -----------------------------------------------------------------------
 static cv::Point2f matchROI_subpixel(const cv::Mat& templ_roi,
                                       const cv::Mat& scene_img,
@@ -254,6 +276,11 @@ static cv::Point2f matchROI_subpixel(const cv::Mat& templ_roi,
     }
 
     cv::Mat result;
+#if defined(__riscv_vector)
+    static const bool kOcvMT = getenv("SBM_OCV_MT") != nullptr;
+    if (!kOcvMT && s_use.type() == CV_8UC1 && t_use.type() == CV_8UC1) ccorrNormedRvv(s_use, t_use, result);
+    else
+#endif
     cv::matchTemplate(s_use, t_use, result, cv::TM_CCORR_NORMED);
 
     double max_val;
@@ -422,6 +449,7 @@ cv::Vec3f refineROI(const cv::Mat& templ_img,
                     float* out_residual,
                     int* out_npts,
                     int* out_ninliers) {
+    struct _T { double t0; _T() : t0(g_roiprof.on ? RoiProf::now() : 0) {} ~_T() { if (g_roiprof.on) { g_roiprof.total += RoiProf::now() - t0; g_roiprof.nCalls++; } } } _troi;
 
     cv::Vec3f pose = initial_pose;
 
@@ -492,8 +520,10 @@ cv::Vec3f refineROI(const cv::Mat& templ_img,
                 cv::Mat roi_unrot = templ_img(cv::Rect(tx-h, ty-h, 2*h, 2*h));
                 cv::Mat roi;
                 if (std::abs(angle_deg) > 0.5f) {
+                    const double _w0 = g_roiprof.on ? RoiProf::now() : 0;
                     cv::Mat M = cv::getRotationMatrix2D(cv::Point2f((float)h,(float)h), -angle_deg, 1.0);
                     cv::warpAffine(roi_unrot, roi, M, roi_unrot.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+                    if (g_roiprof.on) { g_roiprof.warp += RoiProf::now() - _w0; g_roiprof.nWarp++; }
                 } else {
                     roi = roi_unrot.clone();
                 }
@@ -573,8 +603,10 @@ cv::Vec3f refineROI(const cv::Mat& templ_img,
                                               prof_h, config.search_half, &match_score,
                                               t_templ, t_scene, tang_h);
             } else {
+                const double _m0 = g_roiprof.on ? RoiProf::now() : 0;
                 matched = matchROI_subpixel(roi, scene_img, cv::Point2f(ex, ey),
                                             config.search_half, &match_score);
+                if (g_roiprof.on) { g_roiprof.match += RoiProf::now() - _m0; g_roiprof.nMatch++; }
             }
 
             MatchedPoint mp;

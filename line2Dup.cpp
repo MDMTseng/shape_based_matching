@@ -1,6 +1,7 @@
 #include <cstdarg>
 #include "line2Dup.h"
 #include "sbm_log.h"
+#include "sbm_blur7.h"
 #include <iostream>
 
 // Gradient kernel for fused quantize path:
@@ -386,8 +387,19 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
     Mat smoothed;
     int ks = blur_kernel_size | 1;  // ensure odd
     auto pt0 = pnow();
+    // RISC-V: OpenCV's bit-exact 8U Gaussian is generic fixed point with no SIMD there (73 ms for
+    // 640x400 on a C906); sbm_blur7.h reproduces the 7x7 one to the pixel in RVV (4.4 ms).
+    // SBM_OCV_BLUR=1 goes back to OpenCV.
+#if defined(__riscv_vector)
+    static const bool kOcvBlur = getenv("SBM_OCV_BLUR") != nullptr;
+    const bool ownBlur = !kOcvBlur && ks == 7 && src.type() == CV_8UC1;
+#else
+    const bool ownBlur = false;
+#endif
     if (ks <= 1)
         smoothed = src;
+    else if (ownBlur)
+        blur7_u8(src, smoothed);
     else
         GaussianBlur(src, smoothed, Size(ks, ks), 0, 0, BORDER_REPLICATE);
     if (g_profile.enabled) g_profile.blur_ms += pms(pt0);

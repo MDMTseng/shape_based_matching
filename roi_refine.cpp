@@ -278,7 +278,10 @@ static cv::Point2f matchROI_subpixel(const cv::Mat& templ_roi,
     cv::Mat result;
 #if defined(__riscv_vector)
     static const bool kOcvMT = getenv("SBM_OCV_MT") != nullptr;
-    if (!kOcvMT && s_use.type() == CV_8UC1 && t_use.type() == CV_8UC1) ccorrNormedRvv(s_use, t_use, result);
+    // ccorrNormedRvv covers one template row with a single e8m2 vector (32 lanes at VLEN 128) and sums in
+    // u32: wider templates, or areas whose worst-case sum (255^2 per pixel) could overflow, go to OpenCV.
+    if (!kOcvMT && s_use.type() == CV_8UC1 && t_use.type() == CV_8UC1 && t_use.cols <= 32 && t_use.total() <= 66000)
+        ccorrNormedRvv(s_use, t_use, result);
     else
 #endif
     cv::matchTemplate(s_use, t_use, result, cv::TM_CCORR_NORMED);

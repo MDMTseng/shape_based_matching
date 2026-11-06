@@ -433,6 +433,31 @@ static int safeROIHalf(int tx, int ty, int cols, int rows, int roi_half) {
     return roi_half;
 }
 
+// U8 INTER_LINEAR: OpenCV's 10-bit affine coordinates, 5-bit phases.
+static void ownWarpROI(const cv::Mat& src,cv::Mat& dst,double angle,cv::Point2f centre) {
+    double rad=-angle*(CV_PI/180),a=std::cos(rad),b=std::sin(rad);
+    double M[6]={a,b,(1-a)*centre.x-b*centre.y,-b,a,b*centre.x+(1-a)*centre.y};
+    double D=M[0]*M[4]-M[1]*M[3]; D=D!=0 ? 1./D : 0;
+    double A11=M[4]*D,A22=M[0]*D;
+    M[0]=A11; M[1]*=-D; M[3]*=-D; M[4]=A22;
+    double t0=-M[0]*M[2]-M[1]*M[5],t1=-M[3]*M[2]-M[4]*M[5]; M[2]=t0; M[5]=t1;
+    dst.create(src.size(),CV_8U);
+    // Reused across patches/calls on this thread; no per-patch matrix/map allocation.
+    static thread_local std::vector<int> ax,ay; ax.resize(dst.cols); ay.resize(dst.cols);
+    for(int x=0;x<dst.cols;++x) { ax[x]=cvRound(M[0]*x*1024); ay[x]=cvRound(M[3]*x*1024); }
+    for(int y=0;y<dst.rows;++y) {
+        int X0=cvRound((M[1]*y+M[2])*1024)+16,Y0=cvRound((M[4]*y+M[5])*1024)+16;
+        uint8_t* d=dst.ptr<uint8_t>(y);
+        for(int x=0;x<dst.cols;++x) {
+            int X=(X0+ax[x])>>5,Y=(Y0+ay[x])>>5,ix=X>>5,iy=Y>>5,fx=X&31,fy=Y&31;
+            int x0=std::max(0,std::min(ix,src.cols-1)),x1=std::max(0,std::min(ix+1,src.cols-1));
+            int y0=std::max(0,std::min(iy,src.rows-1)),y1=std::max(0,std::min(iy+1,src.rows-1));
+            const uint8_t* p=src.ptr<uint8_t>(y0); const uint8_t* q=src.ptr<uint8_t>(y1);
+            d[x]=((p[x0]*(32-fx)+p[x1]*fx)*(32-fy)+(q[x0]*(32-fx)+q[x1]*fx)*fy+512)>>10;
+        }
+    }
+}
+
 // -----------------------------------------------------------------------
 // Main ROI refinement
 // -----------------------------------------------------------------------
@@ -454,6 +479,11 @@ cv::Vec3f refineROI(const cv::Mat& templ_img,
                     int* out_ninliers) {
     struct _T { double t0; _T() : t0(g_roiprof.on ? RoiProf::now() : 0) {} ~_T() { if (g_roiprof.on) { g_roiprof.total += RoiProf::now() - t0; g_roiprof.nCalls++; } } } _troi;
 
+    static const bool wantOwnWarp=[] { const char* e=getenv("SBM_ROI_OWNWARP"); return e && !strcmp(e,"1"); }();
+    const bool ownWarp=wantOwnWarp && templ_img.type()==CV_8UC1;
+    static const bool checkWarp=getenv("SBM_ROI_WARP_CHECK")!=nullptr;
+    static thread_local std::vector<cv::Mat> warpBuffers;
+    if(ownWarp) warpBuffers.resize(sample_points.size());
     cv::Vec3f pose = initial_pose;
 
     // Iterate: match on iter 0, reuse correspondences for iter 1+
@@ -524,11 +554,23 @@ cv::Vec3f refineROI(const cv::Mat& templ_img,
                 cv::Mat roi;
                 if (std::abs(angle_deg) > 0.5f) {
                     const double _w0 = g_roiprof.on ? RoiProf::now() : 0;
-                    cv::Mat M = cv::getRotationMatrix2D(cv::Point2f((float)h,(float)h), -angle_deg, 1.0);
-                    cv::warpAffine(roi_unrot, roi, M, roi_unrot.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+                    if(ownWarp) {
+                        ownWarpROI(roi_unrot,warpBuffers[si],angle_deg,cv::Point2f((float)h,(float)h));
+                        roi=warpBuffers[si];
+                    } else {
+                        cv::Mat M = cv::getRotationMatrix2D(cv::Point2f((float)h,(float)h), -angle_deg, 1.0);
+                        cv::warpAffine(roi_unrot, roi, M, roi_unrot.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+                    }
+                    if(checkWarp) {
+                        cv::Mat ref,M=cv::getRotationMatrix2D(cv::Point2f((float)h,(float)h),-angle_deg,1.0);
+                        cv::warpAffine(roi_unrot,ref,M,roi_unrot.size(),cv::INTER_LINEAR,cv::BORDER_REPLICATE);
+                        cv::Mat diff; cv::absdiff(roi,ref,diff);
+                        if(cv::countNonZero(diff)) { fprintf(stderr,"SBM_ROI_WARP_CHECK mismatch angle %.9g\n",angle_deg); std::abort(); }
+                    }
                     if (g_roiprof.on) { g_roiprof.warp += RoiProf::now() - _w0; g_roiprof.nWarp++; }
                 } else {
-                    roi = roi_unrot.clone();
+                    if(ownWarp) { roi_unrot.copyTo(warpBuffers[si]); roi=warpBuffers[si]; }
+                    else roi = roi_unrot.clone();
                 }
                 CachedROI cr;
                 cr.patch = roi;

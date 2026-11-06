@@ -479,7 +479,7 @@ cv::Vec3f refineROI(const cv::Mat& templ_img,
                     int* out_ninliers) {
     struct _T { double t0; _T() : t0(g_roiprof.on ? RoiProf::now() : 0) {} ~_T() { if (g_roiprof.on) { g_roiprof.total += RoiProf::now() - t0; g_roiprof.nCalls++; } } } _troi;
 
-    static const bool wantOwnWarp=[] { const char* e=getenv("SBM_ROI_OWNWARP"); return e && !strcmp(e,"1"); }();
+    static const bool wantOwnWarp=[] { const char* e=getenv("SBM_ROI_OWNWARP"); return !e || strcmp(e,"0"); }();   // default on (board-verified); SBM_ROI_OWNWARP=0 for cv::warpAffine
     const bool ownWarp=wantOwnWarp && templ_img.type()==CV_8UC1;
     static const bool checkWarp=getenv("SBM_ROI_WARP_CHECK")!=nullptr;
     static thread_local std::vector<cv::Mat> warpBuffers;

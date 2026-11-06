@@ -1,5 +1,6 @@
 #include <cstdarg>
 #include "line2Dup.h"
+#include "sbmlite_coarse.h"
 #include "sbm_log.h"
 #include "sbm_blur7.h"
 #include <iostream>
@@ -1546,6 +1547,52 @@ static void similarity(const std::vector<Mat> &linear_memories, const Template &
         }
 #endif
     }
+}
+
+// Opt-in sbm-lite coarse path. T=1 scans every reduced pixel and directly reuses
+// the existing gradient, spread, response LUT and RVV similarity implementation.
+void LiteCoarse::prepare(const Mat& gray, float weak, int blur, int spreadSize,
+                         LiteCoarseTiming& times) {
+    auto now=[] { return std::chrono::steady_clock::now(); };
+    auto elapsed=[&](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double,std::milli>(now()-t).count();
+    };
+    CV_Assert(gray.type()==CV_8UC1 && gray.total()%16==0);
+    auto t=now();
+    ColorGradient modality(weak,48,weak);
+    modality.blur_kernel_size=blur; modality.skip_voting=true;
+    auto pyramid=modality.process(gray,Mat(),true);
+    Mat quantized; pyramid->quantize(quantized);
+    times.gradient+=elapsed(t); t=now();
+    Mat wide; spread(quantized,wide,spreadSize);
+    times.spread+=elapsed(t); t=now();
+    std::vector<Mat> response; computeResponseMaps(wide,response);
+    memories.resize(8);
+    for(int i=0;i<8;++i) linearize(response[i],memories[i],1);
+    if(!std::getenv("LITE_GRID") || std::atoi(std::getenv("LITE_GRID")) != 0) {
+        gridMemories.resize(8);
+        for(int i=0;i<8;++i) linearize(response[i],gridMemories[i],2);
+    }
+    size=gray.size(); times.response+=elapsed(t);
+}
+void LiteCoarse::score(const Template& templ, Mat& dst, LiteCoarseTiming& times) const {
+    auto t=std::chrono::steady_clock::now();
+    const int grid=gridMemories.empty()?1:2;
+    similarity(grid==1?memories:gridMemories,templ,dst,size,grid);
+    times.similarity+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
+    // similarity's flattened span includes row tails: callers scan only valid x/y.
+    if(std::getenv("LITE_COARSE_CHECK")) {
+        for(int y=0;y<dst.rows && y*grid<=size.height-templ.height;++y) for(int x=0;x<dst.cols && x*grid<=size.width-templ.width;++x) {
+            unsigned expected=0;
+            for(const auto& f:templ.features) expected+=memories[f.label].ptr<uchar>()[size.width*(y*grid+f.y)+x*grid+f.x];
+            if(expected!=dst.at<ushort>(y,x)) CV_Error(Error::StsError,"LITE_COARSE_CHECK mismatch");
+        }
+    }
+}
+
+int LiteCoarse::scoreAt(const Template& t, int x, int y) const {
+    unsigned sum=0; for(const auto& f:t.features) sum+=memories[f.label].ptr<uchar>()[size.width*(y+f.y)+x+f.x];
+    return int(sum);
 }
 
 static void similarityLocal(const std::vector<Mat> &linear_memories, const Template &templ,

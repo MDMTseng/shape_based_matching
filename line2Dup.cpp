@@ -389,18 +389,20 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
     int ks = blur_kernel_size | 1;  // ensure odd
     auto pt0 = pnow();
     // RISC-V: OpenCV's bit-exact 8U Gaussian is generic fixed point with no SIMD there (73 ms for
-    // 640x400 on a C906); sbm_blur7.h reproduces the 7x7 one to the pixel in RVV (4.4 ms).
-    // SBM_OCV_BLUR=1 goes back to OpenCV.
+    // 640x400 on a C906); sbm_blur7.h reproduces the 3x3, 5x5 and 7x7 ones to the pixel in RVV
+    // (7x7: 4.4 ms). sbm-lite's default is ks 3, which was still 0.69 ms of its 1.05 ms gradient
+    // stage - the last per-frame OpenCV compute on the locate path. SBM_OCV_BLUR=1 goes back to
+    // OpenCV, which is how the bit-exactness is checked on the board.
 #if defined(__riscv_vector)
     static const bool kOcvBlur = getenv("SBM_OCV_BLUR") != nullptr;
-    const bool ownBlur = !kOcvBlur && ks == 7 && src.type() == CV_8UC1;
+    const bool ownBlur = !kOcvBlur && blurSymSupported(ks) && src.type() == CV_8UC1;
 #else
     const bool ownBlur = false;
 #endif
     if (ks <= 1)
         smoothed = src;
     else if (ownBlur)
-        blur7_u8(src, smoothed);
+        blurSym_u8(src, smoothed, ks);
     else
         GaussianBlur(src, smoothed, Size(ks, ks), 0, 0, BORDER_REPLICATE);
     if (g_profile.enabled) g_profile.blur_ms += pms(pt0);

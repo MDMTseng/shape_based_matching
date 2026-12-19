@@ -113,6 +113,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/tests)
 add_executable(test_api line2Dup.cpp icp_refine.cpp roi_refine.cpp shape_matcher.cpp tests/test_api.cpp)
 target_link_libraries(test_api ${OpenCV_LIBS})
 
+add_executable(test_no_features line2Dup.cpp icp_refine.cpp roi_refine.cpp shape_matcher.cpp tests/test_no_features.cpp)
+target_link_libraries(test_no_features ${OpenCV_LIBS})
+
 add_executable(test_simple line2Dup.cpp icp_refine.cpp roi_refine.cpp shape_matcher.cpp tests/test_simple.cpp)
 target_link_libraries(test_simple ${OpenCV_LIBS})
 

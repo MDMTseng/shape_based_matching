@@ -226,12 +226,23 @@ struct FeatureSet {
 /// @param pyramid_T   Decimation factors per pyramid level (e.g., {4, 8}).
 /// @param weak_thresh   Min gradient magnitude for an edge candidate.
 /// @param strong_thresh Gradient magnitude for a strong-edge preference.
+/// @return The features; a set with no levels when the template has too few
+///         edges above the thresholds (low contrast, or a part too small for
+///         the pyramid). Check with hasFeatures() before addModel().
 FeatureSet extractFeatures(const cv::Mat& templ_gray,
                            const cv::Mat& mask = cv::Mat(),
                            int num_features = 128,
                            const std::vector<int>& pyramid_T = {4, 8},
                            float weak_thresh = 30.0f,
                            float strong_thresh = 60.0f);
+
+/// True when the set has at least one pyramid level and every level has
+/// features: what addModel() needs to generate matchable variants.
+bool hasFeatures(const FeatureSet& fs);
+
+/// addModel() failure codes (a model is added only on a count > 0).
+constexpr int kAddModelNoImage    = -1;   ///< empty template image
+constexpr int kAddModelNoFeatures = -2;   ///< too few edge features (see hasFeatures)
 
 /// Keep only the ROTATION-STABLE features of an already-extracted set.
 ///
@@ -437,7 +448,8 @@ public:
     /// @param name       Unique model name (returned in results).
     /// @param features   Pre-extracted features (from extractFeatures or load).
     /// @param config     Rotation/scale/flip configuration.
-    /// @return Number of variants generated, or -1 on failure.
+    /// @return Number of variants generated, or kAddModelNoFeatures (nothing
+    ///         added) when !hasFeatures(features).
     int addModel(const std::string& name,
                  const FeatureSet& features,
                  const ModelConfig& config = ModelConfig());
@@ -460,7 +472,10 @@ public:
     ///        downscale (e.g. a wireframe star: +~3 score at s=0.5). Slightly
     ///        hurts solid/chunky shapes, so it is off (0) by default and the
     ///        full-res features (for refine) are never blurred.
-    /// @return Number of variants generated, or -1 on failure.
+    ///        If the match_scale re-extraction finds too few features (a
+    ///        small part), the full-res features are coordinate-scaled instead.
+    /// @return Number of variants generated; kAddModelNoImage or
+    ///         kAddModelNoFeatures (nothing added) on failure.
     int addModel(const std::string& name,
                  const cv::Mat& templ_gray,
                  const cv::Mat& mask = cv::Mat(),

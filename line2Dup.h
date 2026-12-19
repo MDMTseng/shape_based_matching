@@ -32,6 +32,7 @@ struct Template
     int tl_y;
     int pyramid_level;
     float angle = 0;  ///< Rotation angle in degrees (for feature-rotated templates)
+    float scale = 1;  ///< Scale of the variant this template was generated for
     std::vector<Feature> features;
 
     void read(const cv::FileNode &fn);

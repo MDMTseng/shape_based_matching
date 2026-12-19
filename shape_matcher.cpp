@@ -1895,17 +1895,27 @@ struct ShapeMatcher::Impl {
             }
         }
 
-        // Add base (0-degree) template
+        // One variant per angle start, start+step, ... (< end). Each variant
+        // carries its own angle and scale, which matching decodes: the id
+        // layout is never used to recover them. A 0-degree variant is the
+        // base template as is.
         auto& tps = det.getClassTemplates(class_id);
-        tps.push_back(base_tp);
-        int count = 1;
-
-        // Rotate features for remaining angles
+        int count = 0;
         cv::Point2f center(fs.templ_width * scale / 2.0f,
                            fs.templ_height * scale / 2.0f);
         int pyramid_levels = (int)base_tp.size();
+        constexpr float kZeroAngle = 1e-4f;   // degrees
 
-        for (float a = angle.start + angle.step; a < angle.end; a += angle.step) {
+        for (int ai = 0; ; ++ai) {
+            const float a = angle.start + ai * angle.step;
+            if (!(a < angle.end) || (ai > 0 && angle.step <= 0)) break;
+            if (std::abs(a) < kZeroAngle) {
+                std::vector<line2Dup::Template> tp = base_tp;
+                for (auto& t : tp) { t.angle = 0; t.scale = scale; }
+                tps.push_back(tp);
+                count++;
+                continue;
+            }
             // Rotate feature coordinates + orientation
             std::vector<line2Dup::Template> rot_tp(pyramid_levels);
             float angRad = a * (float)CV_PI / 180.0f;
@@ -1933,6 +1943,7 @@ struct ShapeMatcher::Impl {
                 }
                 rot_tp[l].pyramid_level = l;
                 rot_tp[l].angle = a;
+                rot_tp[l].scale = scale;
             }
 
             // Crop bounding box (inline version of cropTemplates)
@@ -2172,16 +2183,6 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
         nms_r = std::min(fs.templ_width, fs.templ_height) * cfg.nms_radius_scale;
     }
     if (nms_r < 1) nms_r = 1;
-    // Compute angle step for angle-aware NMS
-    float nms_angle_step = 2.0f;
-    if (!impl_->models.empty())
-        nms_angle_step = impl_->models[0].config.angle.step;
-    int templates_per_scale = 1;
-    if (!impl_->models.empty()) {
-        auto& ac = impl_->models[0].config.angle;
-        templates_per_scale = std::max(1, (int)((ac.end - ac.start) / ac.step));
-    }
-
     std::vector<line2Dup::Match> nms_matches;
     for (auto& m : raw_matches) {
         bool suppressed = false;
@@ -2190,11 +2191,10 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
             float dy = (float)((int)(m.y * inv_scale) - (int)(k.y * inv_scale));
             if (dx*dx + dy*dy < nms_r * nms_r) {
                 // Also check angle similarity — only suppress if angles are close
-                int aid_m = m.template_id % templates_per_scale;
-                int aid_k = k.template_id % templates_per_scale;
-                int adiff = std::abs(aid_m - aid_k);
-                adiff = std::min(adiff, templates_per_scale - adiff);
-                float angle_diff = adiff * nms_angle_step;
+                float angle_diff = std::fmod(std::abs(
+                    match_detector.getTemplates(m.class_id, m.template_id)[0].angle -
+                    match_detector.getTemplates(k.class_id, k.template_id)[0].angle), 360.0f);
+                angle_diff = std::min(angle_diff, 360.0f - angle_diff);
                 if (angle_diff < cfg.nms_angle) { suppressed = true; break; }
             }
         }
@@ -2237,16 +2237,9 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
         bool use_flip_templ = is_flip && mi->has_flip;
         auto& fs = use_flip_templ ? mi->features_flip : mi->features;
         auto& tmpl = match_detector.getTemplates(m.class_id, m.template_id);
-        float angle_step = mi->config.angle.step;
-
-        // Compute raw angle from template_id
-        int templates_per_scale = (int)((mi->config.angle.end - mi->config.angle.start) / angle_step);
-        float raw_angle = mi->config.angle.start + (m.template_id % templates_per_scale) * angle_step;
-
-        // Compute scale from template_id
-        int scale_idx = m.template_id / templates_per_scale;
-        float matched_scale = mi->config.scale.min + scale_idx * mi->config.scale.step;
-        if (matched_scale < mi->config.scale.min) matched_scale = mi->config.scale.min;
+        // The variant's own angle and scale (stored when it was generated).
+        float raw_angle = tmpl[0].angle;
+        float matched_scale = tmpl[0].scale;
 
         // Compute object center (user origin, rotated + scaled)
         float scaled_tw = fs.templ_width * matched_scale;

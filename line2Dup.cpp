@@ -2613,6 +2613,12 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
     {
         size_t template_id = static_cast<size_t>(template_id_i);
         const TemplatePyramid &tp = template_pyramids[template_id];
+        // A template with an empty level (too few edge features for the
+        // thresholds) has nothing to score: skip it, never index tp[-1] or
+        // divide by a zero feature count.
+        bool has_features = !tp.empty();
+        for (const Template &t : tp) has_features = has_features && !t.features.empty();
+        if (!has_features) continue;
         // First match over the whole image at the lowest pyramid level
         /// @todo Factor this out into separate function
         const std::vector<LinearMemories> &lowest_lm = lm_pyramid.back();

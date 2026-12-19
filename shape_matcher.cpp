@@ -171,6 +171,13 @@ FeatureSet FeatureSet::load(const std::string& path) {
 // Feature extraction
 // ============================================================
 
+bool hasFeatures(const FeatureSet& fs) {
+    if (fs.levels.empty()) return false;
+    for (const auto& lv : fs.levels)
+        if (lv.features.empty()) return false;
+    return true;
+}
+
 FeatureSet extractFeatures(const cv::Mat& templ_gray,
                            const cv::Mat& mask,
                            int num_features,
@@ -2054,6 +2061,9 @@ int ShapeMatcher::addModelInternal(const std::string& name,
                                    const FeatureSet& features,
                                    const ModelConfig& config,
                                    const FeatureSet* rescaled) {
+    // No features, no variants: an empty pyramid would crash match().
+    if (!hasFeatures(features)) return kAddModelNoFeatures;
+    if (rescaled && !hasFeatures(*rescaled)) rescaled = nullptr;   // coordinate-scale instead
     ModelInfo info;
     info.name = name;
     info.features = features;
@@ -2168,7 +2178,7 @@ int ShapeMatcher::addModel(const std::string& name,
                            const ModelConfig& config,
                            int num_features,
                            int scaled_blur_ksize) {
-    if (templ_gray.empty()) return -1;
+    if (templ_gray.empty()) return kAddModelNoImage;
     const auto& cfg = impl_->match_config;
     FeatureSet full = extractFeatures(templ_gray, mask, num_features,
                                       cfg.T_levels, cfg.weak_threshold, cfg.strong_threshold);

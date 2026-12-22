@@ -2290,7 +2290,12 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
             icp_cfg.max_iterations = cfg.icp_iterations;
             icp_cfg.max_dist = cfg.icp_max_dist;
 
-            icp_refine::Pose2D init(scene_x, scene_y, raw_angle);
+            // Start at the variant's scale: ICP from scale 1 slid a scaled part's
+            // template until one end fit (a 1280 px plate at 0.97: 16 px off at
+            // score 100). With a scale range, refine the scale too (Sim2): the
+            // grid step leaves up to half a step, which a long part cannot hide.
+            icp_cfg.use_scale = mi->config.scale.max > mi->config.scale.min;
+            icp_refine::Pose2D init(scene_x, scene_y, raw_angle, matched_scale);
             auto refined = icp_refine::refineInverse(
                 fs.cached_templ_scene,
                 fs.templ_width, fs.templ_height,
@@ -2300,6 +2305,7 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
             scene_x = refined.x;
             scene_y = refined.y;
             raw_angle = refined.angle;
+            if (icp_cfg.use_scale) matched_scale = refined.scale;
 
             // Recompute user coordinates from refined pose
             rad = -raw_angle * (float)CV_PI / 180.0f;

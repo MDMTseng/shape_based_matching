@@ -662,13 +662,24 @@ static Pose2D refineInverseCore(
 
     Pose2D pose = initial_pose;
     float prev_fitness = 0, prev_rmse = kInitialRMSE;
+    // Parameters: theta, tx, ty [, scale]. The scene point maps to template
+    // space as t = R^T (s - p) / k + tc; k is the pose's scale (the matched
+    // variant's), refined only with config.use_scale.
+    const int NP = config.use_scale ? 4 : 3;
 
     for (int iter = 0; iter < config.max_iterations; ++iter) {
         float rad = pose.angle * (float)CV_PI / 180.0f;
         float cs = std::cos(rad), sn = std::sin(rad);
         float inv_cs = cs, inv_sn = -sn;  // R^T
+        const float ik = 1.0f / pose.scale;
 
-        float ATA[3][3] = {}, ATb[3] = {};
+        float ATA[4][4] = {}, ATb[4] = {};
+        auto add = [&](const float* j, float e, float w) {
+            for (int r = 0; r < NP; ++r) {
+                for (int c = r; c < NP; ++c) ATA[r][c] += w * j[r] * j[c];
+                ATb[r] -= w * j[r] * e;
+            }
+        };
         float total_error = 0;
         int inlier_count = 0;
 
@@ -677,8 +688,10 @@ static Pose2D refineInverseCore(
 
             // Inverse-transform scene point to template space
             float dx_s = sx - pose.x, dy_s = sy - pose.y;
-            float tx = inv_cs * dx_s - inv_sn * dy_s + tcx;
-            float ty = inv_sn * dx_s + inv_cs * dy_s + tcy;
+            float ux = inv_cs * dx_s - inv_sn * dy_s;
+            float uy = inv_sn * dx_s + inv_cs * dy_s;
+            float tx = ux * ik + tcx;
+            float ty = uy * ik + tcy;
 
             int ix = (int)(tx + 0.5f), iy = (int)(ty + 0.5f);
             if (ix < 0 || ix >= TW || iy < 0 || iy >= TH) continue;
@@ -709,36 +722,18 @@ static Pose2D refineInverseCore(
             total_error += e_plane * e_plane;
             ++inlier_count;
 
-            // Jacobian
-            float dtx_da = -sn * dx_s + cs * dy_s;
-            float dty_da = -cs * dx_s - sn * dy_s;
-
-            float jp0 = dtx_da * tnx + dty_da * tny;
-            float jp1 = (-cs * tnx + sn * tny);
-            float jp2 = (-sn * tnx - cs * tny);
-
-            ATA[0][0] += jp0*jp0; ATA[0][1] += jp0*jp1; ATA[0][2] += jp0*jp2;
-            ATA[1][1] += jp1*jp1; ATA[1][2] += jp1*jp2;
-            ATA[2][2] += jp2*jp2;
-            ATb[0] -= jp0 * e_plane;
-            ATb[1] -= jp1 * e_plane;
-            ATb[2] -= jp2 * e_plane;
+            // Jacobian of t: d/dtheta = dU/dtheta / k, d/dp = -R^T / k, d/dk = -U / k^2
+            float dtx_da = (-sn * dx_s + cs * dy_s) * ik;
+            float dty_da = (-cs * dx_s - sn * dy_s) * ik;
+            const float jx[4] = { dtx_da, -cs * ik, -sn * ik, -ux * ik * ik };
+            const float jy[4] = { dty_da,  sn * ik, -cs * ik, -uy * ik * ik };
+            float jp[4];
+            for (int r = 0; r < 4; ++r) jp[r] = jx[r] * tnx + jy[r] * tny;
+            add(jp, e_plane, 1.0f);
 
             // Point-to-point regularization
             float w = config.point_to_point_weight;
-            if (w > 0) {
-                float jx0 = dtx_da, jx1 = -cs, jx2 = -sn;
-                float jy0 = dty_da, jy1 = sn,  jy2 = -cs;
-                ATA[0][0] += w*(jx0*jx0+jy0*jy0);
-                ATA[0][1] += w*(jx0*jx1+jy0*jy1);
-                ATA[0][2] += w*(jx0*jx2+jy0*jy2);
-                ATA[1][1] += w*(jx1*jx1+jy1*jy1);
-                ATA[1][2] += w*(jx1*jx2+jy1*jy2);
-                ATA[2][2] += w*(jx2*jx2+jy2*jy2);
-                ATb[0] -= w*(jx0*ddx+jy0*ddy);
-                ATb[1] -= w*(jx1*ddx+jy1*ddy);
-                ATb[2] -= w*(jx2*ddx+jy2*ddy);
-            }
+            if (w > 0) { add(jx, ddx, w); add(jy, ddy, w); }
         }
 
         if (inlier_count == 0) break;
@@ -752,9 +747,16 @@ static Pose2D refineInverseCore(
         prev_fitness = pose.fitness;
         prev_rmse = pose.rmse;
 
-        symmetrize3x3(ATA, kRegularization);
-        float update[3] = {};
-        if (!solve3x3(ATA, ATb, update)) break;
+        float update[4] = {};
+        if (config.use_scale) {
+            for (int r = 0; r < 4; ++r) { for (int c = 0; c < r; ++c) ATA[r][c] = ATA[c][r]; ATA[r][r] += kRegularization; }
+            if (!solve4x4(ATA, ATb, update)) break;
+        } else {
+            float A3[3][3], b3[3];
+            for (int r = 0; r < 3; ++r) { b3[r] = ATb[r]; for (int c = 0; c < 3; ++c) A3[r][c] = ATA[r][c]; }
+            symmetrize3x3(A3, kRegularization);
+            if (!solve3x3(A3, b3, update)) break;
+        }
 
         float d_theta = std::max(kMaxAngleUpdateLo, std::min(kMaxAngleUpdateHi, update[0]));
         float d_tx = std::max(kMaxTranslationUpdateLo, std::min(kMaxTranslationUpdateHi, update[1]));
@@ -762,6 +764,10 @@ static Pose2D refineInverseCore(
         pose.angle += d_theta * 180.0f / (float)CV_PI;
         pose.x += d_tx;
         pose.y += d_ty;
+        if (config.use_scale) {
+            float d_scale = std::max(kMaxScaleUpdateLo, std::min(kMaxScaleUpdateHi, update[3]));
+            pose.scale = std::max(kMinScale, std::min(kMaxScale, pose.scale + d_scale));
+        }
     }
 
     pose.angle = std::fmod(pose.angle, 360.0f);

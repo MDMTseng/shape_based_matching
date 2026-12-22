@@ -1,3 +1,4 @@
+#include "sbm_parallel.hpp"
 #include "line2Dup.h"
 #include "sbm_log.h"
 #include <iostream>
@@ -374,8 +375,8 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
             pt0 = pnow();
             angle = Mat::zeros(src.size(), CV_8U);
 
-            #pragma omp parallel for schedule(static)
-            for (int r = 1; r < src.rows - 1; ++r) {
+            sbm::parallel_for((src.rows - 1) - (1), [&](int r_i) {
+                const int r = (1) + r_i;
                 const uchar *row_prev = smoothed.ptr<uchar>(r-1);
                 const uchar *row_curr = smoothed.ptr<uchar>(r);
                 const uchar *row_next = smoothed.ptr<uchar>(r+1);
@@ -528,7 +529,7 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
                     }
                     angle_r[c] = (uchar)(1 << bin);
                 }
-            }
+            });
             if (g_profile.enabled) {
                 g_profile.sobel_ms += pms(pt0);
                 // quantize+voting time is included in sobel_ms for fused path
@@ -537,13 +538,10 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
         // Non-fused path: separate Sobel → Quantize → Vote
         Mat sobel_dx_16s, sobel_dy_16s;
         pt0 = pnow();
-        #pragma omp parallel sections
-        {
-            #pragma omp section
-            Sobel(smoothed, sobel_dx_16s, CV_16S, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
-            #pragma omp section
-            Sobel(smoothed, sobel_dy_16s, CV_16S, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
-        }
+        sbm::parallel_for(2, [&](int axis) {   // dx and dy side by side
+            if (axis == 0) Sobel(smoothed, sobel_dx_16s, CV_16S, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
+            else           Sobel(smoothed, sobel_dy_16s, CV_16S, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
+        });
         if (g_profile.enabled) g_profile.sobel_ms += pms(pt0);
 
         if (!match_only) {
@@ -562,8 +560,8 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
             pt0 = pnow();
             angle = Mat::zeros(src.size(), CV_8U);
 
-            #pragma omp parallel for schedule(static)
-            for (int r = 1; r < src.rows - 1; ++r) {
+            sbm::parallel_for((src.rows - 1) - (1), [&](int r_i) {
+                const int r = (1) + r_i;
                 const short *dx = sobel_dx_16s.ptr<short>(r);
                 const short *dy = sobel_dy_16s.ptr<short>(r);
                 float *mag_r = match_only ? nullptr : magnitude.ptr<float>(r);
@@ -594,15 +592,15 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
                     }
                     angle_r[c] = (uchar)(1 << bin);
                 }
-            }
+            });
             if (g_profile.enabled) g_profile.voting_ms += pms(pt0);
         } else {
         // Voting path: need quantize → intermediate buffers → vote → bitmask
         Mat quantized_unfiltered = Mat::zeros(src.size(), CV_8U);
         Mat mag_mask = Mat::zeros(src.size(), CV_8U);
 
-        #pragma omp parallel for schedule(static)
-        for (int r = 1; r < src.rows - 1; ++r) {
+        sbm::parallel_for((src.rows - 1) - (1), [&](int r_i) {
+            const int r = (1) + r_i;
             const short *dx = sobel_dx_16s.ptr<short>(r);
             const short *dy = sobel_dy_16s.ptr<short>(r);
             float *mag_r = match_only ? nullptr : magnitude.ptr<float>(r);
@@ -635,7 +633,7 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
                 }
                 qr[c] = (uchar)bin;
             }
-        }
+        });
         if (g_profile.enabled) g_profile.quantize_ms += pms(pt0);
 
         pt0 = pnow();
@@ -650,8 +648,8 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
         const __m256i one = _mm256_set1_epi8(1);
         const __m256i thresh_vote = _mm256_set1_epi8((char)(NEIGHBOR_THRESHOLD - 1));
 
-        #pragma omp parallel for schedule(static)
-        for (int r = 1; r < src.rows - 1; ++r) {
+        sbm::parallel_for((src.rows - 1) - (1), [&](int r_i) {
+            const int r = (1) + r_i;
             const uchar *q_prev = quantized_unfiltered.ptr<uchar>(r-1);
             const uchar *q_curr = quantized_unfiltered.ptr<uchar>(r);
             const uchar *q_next = quantized_unfiltered.ptr<uchar>(r+1);
@@ -696,10 +694,10 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
                         angle_r[c] = (uchar)(1 << center_bin);
                 }
             }
-        }
+        });
 #else
-        #pragma omp parallel for schedule(static)
-        for (int r = 1; r < src.rows - 1; ++r) {
+        sbm::parallel_for((src.rows - 1) - (1), [&](int r_i) {
+            const int r = (1) + r_i;
             const uchar *q_prev = quantized_unfiltered.ptr<uchar>(r-1);
             const uchar *q_curr = quantized_unfiltered.ptr<uchar>(r);
             const uchar *q_next = quantized_unfiltered.ptr<uchar>(r+1);
@@ -717,7 +715,7 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
                         angle_r[c] = (uchar)(1 << center_bin);
                 }
             }
-        }
+        });
 #endif
         } // end voting
 
@@ -1358,9 +1356,14 @@ static void similarity(const std::vector<Mat> &linear_memories, const Template &
     int span_x = W - wf;
     int span_y = H - hf;
 
+    // The template does not fit the image at this level (a variant turned or
+    // scaled larger than the scene): no position, so no match. Without this
+    // template_positions goes negative and a buffer of that size throws.
+    dst = Mat::zeros(H, W, CV_16U);
+    if (span_x < 0 || span_y < 0) return;
+
     int template_positions = span_y * W + span_x + 1;
 
-    dst = Mat::zeros(H, W, CV_16U);
     short *dst_ptr = dst.ptr<short>();
 
     // Collect valid feature LM pointers upfront
@@ -1559,6 +1562,8 @@ static void similarity_64(const std::vector<Mat> &linear_memories, const Templat
     /// @todo In old code, dst is buffer of size m_U. Could make it something like
     /// (span_x)x(span_y) instead?
     dst = Mat::zeros(H, W, CV_8U);
+    // The template does not fit the image at this level: no match (see similarity()).
+    if (span_x < 0 || span_y < 0) return;
     uchar *dst_ptr = dst.ptr<uchar>();
 
     // Compute the similarity measure for this template by accumulating the contribution of
@@ -1950,8 +1955,8 @@ std::vector<Match> Detector::match(Mat source, float threshold,
 
                 // Parallelized row loop: each thread gets private row buffers.
                 // No write conflicts because each (grid_row, dec_r) pair is unique per row r.
-                #pragma omp parallel for schedule(dynamic, 16)
-                for (int r = 0; r < src_rows; ++r) {
+                sbm::parallel_for((src_rows) - (0), [&](int r_i) {
+                    const int r = (0) + r_i;
                 // Per-thread row buffers (allocated on first use via thread-local)
                 thread_local std::vector<uchar> v_or_buf, hv_spread_buf, discount_buf;
                 thread_local std::vector<uchar> response_buf;
@@ -2346,7 +2351,7 @@ std::vector<Match> Detector::match(Mat source, float threshold,
                         }
 #endif
                     }
-                }
+                });
             }
 
                 if (g_profile.enabled)
@@ -2534,9 +2539,8 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
     // MSVC OpenMP only supports 2.0 (no custom reductions, no unsigned loop var).
     // Use critical section for thread-safe match collection instead.
     int num_templates = static_cast<int>(template_pyramids.size());
-#pragma omp parallel for schedule(dynamic)
-    for (int template_id_i = 0; template_id_i < num_templates; ++template_id_i)
-    {
+    sbm::parallel_for((num_templates) - (0), [&](int template_id_i_i) {
+        const int template_id_i = (0) + template_id_i_i;
         size_t template_id = static_cast<size_t>(template_id_i);
         const TemplatePyramid &tp = template_pyramids[template_id];
         // A template with an empty level (too few edge features for the
@@ -2544,7 +2548,7 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
         // divide by a zero feature count.
         bool has_features = !tp.empty();
         for (const Template &t : tp) has_features = has_features && !t.features.empty();
-        if (!has_features) continue;
+        if (!has_features) return;   // next template (was a loop continue)
         // First match over the whole image at the lowest pyramid level
         /// @todo Factor this out into separate function
         const std::vector<LinearMemories> &lowest_lm = lm_pyramid.back();
@@ -2715,7 +2719,7 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
 
         #pragma omp critical
         matches.insert(matches.end(), candidates.begin(), candidates.end());
-    }
+    });
 }
 
 int Detector::addTemplate(const Mat source, const std::string &class_id,

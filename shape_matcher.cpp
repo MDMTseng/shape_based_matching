@@ -1,6 +1,7 @@
 /// @file shape_matcher.cpp
 /// @brief High-level shape-based matching API implementation.
 
+#include "sbm_parallel.hpp"
 #include "shape_matcher.h"
 #include "sbm_log.h"
 #include "line2Dup.h"
@@ -2229,8 +2230,8 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
 
 
 
-    #pragma omp parallel for schedule(dynamic) if(n_matches >= 4)
-    for (int mi_idx = 0; mi_idx < n_matches; ++mi_idx) {
+    sbm::parallel_for((n_matches) - (0), [&](int mi_idx_i) {
+        const int mi_idx = (0) + mi_idx_i;
         auto& m = nms_matches[mi_idx];
         // Find which model this belongs to
         ModelInfo* mi = nullptr;
@@ -2239,7 +2240,7 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
             if (m.class_id == model.class_id) { mi = &model; break; }
             if (m.class_id == model.class_id_flip) { mi = &model; is_flip = true; break; }
         }
-        if (!mi) continue;
+        if (!mi) return;   // next match (was a loop continue)
 
         // For a flipped match, refine against the COMPLETE independent flipped template
         // (its own mirrored templ_image / refine_points / origin / caches) rather than
@@ -2380,7 +2381,7 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
         r.refine_residual = roi_residual_out;
         results[mi_idx] = r;
         valid[mi_idx] = 1;
-    }
+    });
 
     // Remove invalid entries
     std::vector<MatchResult> final_results;

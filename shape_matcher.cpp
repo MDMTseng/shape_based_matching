@@ -8,6 +8,7 @@
 #include "icp_refine.h"
 #include "roi_refine.h"
 
+#include <map>
 #include <opencv2/imgproc.hpp>
 #if CV_VERSION_MAJOR >= 5
 #include <opencv2/geometry/2d.hpp>   // getRotationMatrix2D moved here in OpenCV 5
@@ -2495,6 +2496,26 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
     if (roi_pre > 0.f && cfg.refine == RefineMode::ROI && !scene.empty())
         cv::resize(scene, pre_scene, cv::Size(), roi_pre, roi_pre, cv::INTER_AREA);
 
+    // The ROI points of every template that has a match, chosen HERE and only
+    // read in the loop. selectOptimizedPoints() is const but writes its cache,
+    // and with user-picked points it writes it on every call: from several
+    // threads at once that freed one vector twice -- STATUS_HEAP_CORRUPTION
+    // (0xC0000374). Caught in a debugger under CPU load, 2026-12-23.
+    std::map<const FeatureSet*, std::vector<cv::Point2f>> roi_points;
+    if (cfg.refine == RefineMode::ROI && !scene.empty()) {
+        for (const auto& m : nms_matches) {
+            for (const auto& model : impl_->models) {
+                const bool flip = m.class_id != model.class_id;
+                if (flip && m.class_id != model.class_id_flip) continue;
+                const FeatureSet& f = (flip && model.has_flip) ? model.features_flip : model.features;
+                if (!f.templ_image.empty() && !roi_points.count(&f))
+                    roi_points[&f] = f.selectOptimizedPoints(kDefaultOptPoints, cfg.roi_min_spacing,
+                                                             cfg.roi_edge_only_points);
+                break;
+            }
+        }
+    }
+
     #pragma omp parallel for schedule(dynamic) if(n_matches >= 4)
     for (int mi_idx = 0; mi_idx < n_matches; ++mi_idx) {
         auto& m = nms_matches[mi_idx];
@@ -2610,10 +2631,8 @@ std::vector<MatchResult> ShapeMatcher::match(const cv::Mat& scene) const {
 
         // ROI-based refinement
         if (cfg.refine == RefineMode::ROI && !fs.templ_image.empty() && !scene.empty()) {
-            // Use sensitivity-optimized point selection
-            // cached_opt_points was pre-computed in addModel(); read-only here (thread-safe)
-            auto opt_points = fs.selectOptimizedPoints(kDefaultOptPoints, cfg.roi_min_spacing,
-                                                       cfg.roi_edge_only_points);
+            // Sensitivity-optimized points, selected before the loop (see above).
+            const std::vector<cv::Point2f>& opt_points = roi_points.at(&fs);
             std::vector<roi_refine::SamplePoint> sample_pts;
             for (int pi = 0; pi < (int)opt_points.size(); pi++) {
                 roi_refine::SamplePoint sp;
